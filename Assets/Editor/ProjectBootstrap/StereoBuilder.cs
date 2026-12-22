@@ -65,6 +65,18 @@ namespace ProjectBootstrap
             BuildAndExit(BuildScenes(), AndroidApk, BuildTarget.Android);
         }
 
+        // Pre-export hook for Unity Build Automation: regenerates Core and registers all scenes
+        // in Build Settings without calling EditorApplication.Exit.
+        public static void PrepareCloudBuild()
+        {
+            var scenes = BuildScenes();
+            var buildScenes = new EditorBuildSettingsScene[scenes.Length];
+            for (var i = 0; i < scenes.Length; i++)
+                buildScenes[i] = new EditorBuildSettingsScene(scenes[i], true);
+            EditorBuildSettings.scenes = buildScenes;
+            Debug.Log($"[Build] Cloud build prepared with {scenes.Length} scenes.");
+        }
+
         // The same scenes as an Xcode project for the iPhone, which Xcode then builds and signs.
         // Invoke with: -buildTarget iOS -executeMethod ProjectBootstrap.StereoBuilder.BuildIos
         public static void BuildIos()
