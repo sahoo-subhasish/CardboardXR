@@ -124,27 +124,52 @@ Shader "CardboardXR/Boundary"
 
             half4 Frag(Varyings input) : SV_Target
             {
+                // Uniform early-out across the entire plane when scan, warning and highlight are all off.
+                if (_BoundaryScan <= 0.001 && _BoundaryRadius <= 0.001 && _Highlight <= 0.001)
+                    return half4(0.0, 0.0, 0.0, 0.0);
+
+                // Compute screen-space derivatives before any per-pixel branches (required for valid ddx/ddy).
                 float3 session = mul(_BoundaryWorldToSession, float4(input.positionWS, 1.0)).xyz;
                 float pixel = max(max(fwidth(session.x), fwidth(session.z)), 1e-5);
-                float mark = Mark(session.xz, pixel);
+
+                if (input.edge <= 0.001 || _Appear <= 0.001)
+                    return half4(0.0, 0.0, 0.0, 0.0);
 
                 // The scan wave: shown behind its front, brightest at the crest.
-                float fromOrigin = distance(input.positionWS.xz, _BoundaryWave.xz);
-                float revealed = saturate((_BoundaryWave.w - fromOrigin) / _WaveWidth + 1.0);
-                float crest = saturate(1.0 - abs(_BoundaryWave.w - fromOrigin) / _WaveWidth);
-                float scan = _BoundaryScan * revealed;
+                half scan = 0.0;
+                half crest = 0.0;
+                if (_BoundaryScan > 0.001)
+                {
+                    float fromOrigin = distance(input.positionWS.xz, _BoundaryWave.xz);
+                    half revealed = saturate((_BoundaryWave.w - fromOrigin) / _WaveWidth + 1.0);
+                    crest = saturate(1.0 - abs(_BoundaryWave.w - fromOrigin) / _WaveWidth);
+                    scan = _BoundaryScan * revealed;
+                }
 
-                float across = distance(input.positionWS.xz, _BoundaryHead.xz);
-                float reach = saturate((_BoundaryRadius - across) / _Fade);
-                float aboveFloor = saturate((input.positionWS.y - _BoundaryFloor - k_FloorBand) / 0.05);
-                float warning = reach * aboveFloor;
+                half warning = 0.0;
+                if (_BoundaryRadius > 0.001)
+                {
+                    float across = distance(input.positionWS.xz, _BoundaryHead.xz);
+                    half reach = saturate((_BoundaryRadius - across) / _Fade);
+                    half aboveFloor = saturate((input.positionWS.y - _BoundaryFloor - k_FloorBand) / 0.05);
+                    warning = reach * aboveFloor;
+                }
 
-                float spot = smoothstep(0.0, 1.0, saturate(1.0 - distance(input.positionWS, _GazePoint.xyz) / _SpotRadius));
-                float highlight = _Highlight * spot;
-                float shown = max(max(scan, warning), highlight) * _Appear * smoothstep(0.0, 1.0, input.edge);
-                float glow = crest * _BoundaryScan;
+                half highlight = 0.0;
+                if (_Highlight > 0.001)
+                {
+                    half spot = smoothstep(0.0, 1.0, saturate(1.0 - distance(input.positionWS, _GazePoint.xyz) / _SpotRadius));
+                    highlight = _Highlight * spot;
+                }
+
+                half shown = max(max(scan, warning), highlight) * _Appear * smoothstep(0.0, 1.0, input.edge);
+                if (shown <= 0.001)
+                    return half4(0.0, 0.0, 0.0, 0.0);
+
+                half mark = Mark(session.xz, pixel);
+                half glow = crest * _BoundaryScan;
                 half3 color = lerp(_Color.rgb, _HighlightColor.rgb, highlight) + glow * 0.5;
-                float fill = lerp(_Fill, _HighlightFill, highlight) + glow * 0.08;
+                half fill = lerp(_Fill, _HighlightFill, highlight) + glow * 0.08;
                 return half4(color, shown * saturate(mark * (1.0 + glow) + fill) * _Color.a);
             }
             ENDHLSL

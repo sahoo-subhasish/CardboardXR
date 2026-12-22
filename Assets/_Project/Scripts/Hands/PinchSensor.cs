@@ -45,11 +45,11 @@ namespace CardboardXR.Hands
         [SerializeField] GazePointer m_Gaze;
         [SerializeField] ModelAsset m_Detector;
         [SerializeField] ModelAsset m_Landmarker;
-        [Tooltip("The camera's requested size and rate. Lower costs less; the models see at most 640 wide anyway.")]
-        [SerializeField] Vector2Int m_CameraSize = new(640, 480);
-        [SerializeField] int m_CameraFps = 15;
+        [Tooltip("The camera's requested size and rate. Lower costs less; the models see at most 224x224 crops.")]
+        [SerializeField] Vector2Int m_CameraSize = new(320, 240);
+        [SerializeField] int m_CameraFps = 12;
         [Tooltip("While no hand is followed, the palm detector runs at most this often, in seconds.")]
-        [SerializeField] float m_SearchInterval = 0.2f;
+        [SerializeField] float m_SearchInterval = 0.5f;
         [SerializeField, Range(0f, 1f)] float m_MinPalmScore = 0.5f;
         [SerializeField, Range(0f, 1f)] float m_MinHandPresence = 0.5f;
 
@@ -74,6 +74,8 @@ namespace CardboardXR.Hands
         NativeArray<byte> m_NextImage;
         int m_Width, m_Height;
         int m_NextWidth, m_NextHeight;
+        bool m_FlipRows, m_FlipCols;
+        bool m_NextFlipRows, m_NextFlipCols;
         bool m_HasNextImage;
         bool m_ReadbackInFlight;
         bool m_Running;
@@ -94,6 +96,8 @@ namespace CardboardXR.Hands
         float m_NextSearch;
 
         // Statistics for the status line.
+        readonly Stopwatch m_StepStopwatch = new();
+        readonly Stopwatch m_ReadStopwatch = new();
         int m_Reads, m_Frames, m_Detections, m_Landmarks, m_Losses, m_Pinches;
         double m_ReadMs, m_DetectMs, m_LandmarkMs;
         float m_MinRatio = float.PositiveInfinity, m_MaxRatio;
@@ -262,25 +266,25 @@ namespace CardboardXR.Hands
             (m_Image, m_NextImage) = (m_NextImage, m_Image);
             m_Width = m_NextWidth;
             m_Height = m_NextHeight;
+            m_FlipRows = m_NextFlipRows;
+            m_FlipCols = m_NextFlipCols;
             m_HasNextImage = false;
             m_Frames++;
-            var stopwatch = Stopwatch.StartNew();
 
             if (m_Region == null)
             {
-                stopwatch.Restart();
+                m_StepStopwatch.Restart();
                 var letterbox = Letterbox.Fit(m_Width, m_Height, PalmDecoder.InputSize);
-                ImageSampler.SampleLetterbox(m_Image, m_Width, m_Height, letterbox, m_DetectorPixels);
+                ImageSampler.SampleLetterbox(m_Image, m_Width, m_Height, letterbox, m_DetectorPixels, m_FlipRows, m_FlipCols);
                 m_DetectorInput.Upload(m_DetectorPixels);
                 m_DetectorWorker.Schedule(m_DetectorInput);
                 using (var scores = await (m_DetectorWorker.PeekOutput(m_ScoresIndex) as Tensor<float>).ReadbackAndCloneAsync())
                     CopyTo(scores, m_Scores);
-                using (var boxes = (m_DetectorWorker.PeekOutput(m_BoxesIndex) as Tensor<float>).ReadbackAndClone())
-                    CopyTo(boxes, m_Boxes);
-                m_DetectMs += stopwatch.Elapsed.TotalMilliseconds;
-                m_Detections++;
                 if (!m_Running)
                     return true;
+                CopyTo(m_DetectorWorker.PeekOutput(m_BoxesIndex) as Tensor<float>, m_Boxes);
+                m_DetectMs += m_StepStopwatch.Elapsed.TotalMilliseconds;
+                m_Detections++;
                 if (!PalmDecoder.TryDecodeBest(m_Boxes, m_Scores, m_Anchors, m_MinPalmScore, out var palm))
                 {
                     m_NextSearch = Time.unscaledTime + m_SearchInterval;
@@ -289,24 +293,21 @@ namespace CardboardXR.Hands
                 m_Region = HandRegion.FromPalm(palm, letterbox);
             }
 
-            stopwatch.Restart();
+            m_StepStopwatch.Restart();
             var region = m_Region.Value;
-            ImageSampler.SampleRegion(m_Image, m_Width, m_Height, region, k_LandmarkerSize, m_LandmarkerPixels);
+            ImageSampler.SampleRegion(m_Image, m_Width, m_Height, region, k_LandmarkerSize, m_LandmarkerPixels, m_FlipRows, m_FlipCols);
             m_LandmarkerInput.Upload(m_LandmarkerPixels);
             m_LandmarkerWorker.Schedule(m_LandmarkerInput);
             using (var landmarks = await (m_LandmarkerWorker.PeekOutput(m_LandmarksIndex) as Tensor<float>).ReadbackAndCloneAsync())
                 CopyTo(landmarks, m_LandmarkValues);
-            float presence, handedness;
-            using (var output = (m_LandmarkerWorker.PeekOutput(m_PresenceIndex) as Tensor<float>).ReadbackAndClone())
-                presence = output[0];
-            using (var output = (m_LandmarkerWorker.PeekOutput(m_HandednessIndex) as Tensor<float>).ReadbackAndClone())
-                handedness = output[0];
-            // The model may give a probability or a logit.
-            RightHandScore = handedness < 0f || handedness > 1f ? PalmDecoder.Sigmoid(handedness) : handedness;
-            m_LandmarkMs += stopwatch.Elapsed.TotalMilliseconds;
-            m_Landmarks++;
             if (!m_Running)
                 return true;
+            var presence = ReadScalar(m_LandmarkerWorker.PeekOutput(m_PresenceIndex) as Tensor<float>);
+            var handedness = ReadScalar(m_LandmarkerWorker.PeekOutput(m_HandednessIndex) as Tensor<float>);
+            // The model may give a probability or a logit.
+            RightHandScore = handedness < 0f || handedness > 1f ? PalmDecoder.Sigmoid(handedness) : handedness;
+            m_LandmarkMs += m_StepStopwatch.Elapsed.TotalMilliseconds;
+            m_Landmarks++;
 
             if (presence < 0f || presence > 1f)
                 presence = PalmDecoder.Sigmoid(presence);
@@ -395,7 +396,7 @@ namespace CardboardXR.Hands
                           (m_AsyncReadback ? "read back without waiting" : "can't be read back, so read with GetPixels32"));
             }
 
-            var stopwatch = Stopwatch.StartNew();
+            m_ReadStopwatch.Restart();
             if (m_AsyncReadback)
             {
                 if (m_ReadbackInFlight)
@@ -413,7 +414,7 @@ namespace CardboardXR.Hands
                 using (var pixels = new NativeArray<Color32>(m_Pixels, Allocator.Temp))
                     TakeFrame(pixels, width, height, "read with GetPixels32");
             }
-            m_ReadMs += stopwatch.Elapsed.TotalMilliseconds;
+            m_ReadMs += m_ReadStopwatch.Elapsed.TotalMilliseconds;
         }
 
         void OnReadback(AsyncGPUReadbackRequest request)
@@ -427,9 +428,9 @@ namespace CardboardXR.Hands
                 m_AsyncReadback = false;
                 return;
             }
-            var stopwatch = Stopwatch.StartNew();
+            m_ReadStopwatch.Restart();
             TakeFrame(request.GetData<Color32>(), request.width, request.height, "read back without waiting");
-            m_ReadMs += stopwatch.Elapsed.TotalMilliseconds;
+            m_ReadMs += m_ReadStopwatch.Elapsed.TotalMilliseconds;
         }
 
         void TakeFrame(NativeArray<Color32> source, int width, int height, string how)
@@ -440,35 +441,16 @@ namespace CardboardXR.Hands
                     m_NextImage.Dispose();
                 m_NextImage = new NativeArray<byte>(width * height * 4, Allocator.Persistent);
             }
-            CopyRows(source, m_NextImage, width, height);
+            // Single bulk copy; ImageSampler handles orientation on the fly during sampling.
+            var turned = Mathf.RoundToInt(m_Camera.videoRotationAngle) % 360 == 180;
+            NativeArray<Color32>.Copy(source, m_NextImage.Reinterpret<Color32>(1));
+            m_NextFlipRows = !turned;
+            m_NextFlipCols = turned;
             m_NextWidth = width;
             m_NextHeight = height;
             m_HasNextImage = true;
             m_Reads++;
             LogCamera(width, height, how);
-        }
-
-        // Color32 is laid out as RGBA bytes, which is what the samplers read, so rows copy whole.
-        // Upside down on the screen when the camera sensor's rotation is 180.
-        void CopyRows(NativeArray<Color32> source, NativeArray<byte> target, int width, int height)
-        {
-            // Both readbacks give the bottom row first, so the rows are always turned over, whatever
-            // videoVerticallyMirrored says: on the iPhone it says true, and trusting it left the image
-            // mirrored top to bottom. That went unnoticed at first because a mirrored hand also reads as
-            // the other hand, which cancelled out in the palm test; it showed as the settings button
-            // moving down when the hand moved up (SettingsSummoner).
-            var turned = Mathf.RoundToInt(m_Camera.videoRotationAngle) % 360 == 180;
-            var flipRows = !turned;
-            var pixels = target.Reinterpret<Color32>(1);
-            for (var y = 0; y < height; y++)
-            {
-                var row = (flipRows ? height - 1 - y : y) * width;
-                NativeArray<Color32>.Copy(source, row, pixels, y * width, width);
-                if (!turned)
-                    continue;
-                for (int left = y * width, right = left + width - 1; left < right; left++, right--)
-                    (pixels[left], pixels[right]) = (pixels[right], pixels[left]);
-            }
         }
 
         void LogCamera(int width, int height, string how)
@@ -482,9 +464,16 @@ namespace CardboardXR.Hands
 
         static void CopyTo(Tensor<float> tensor, float[] values)
         {
-            var count = Mathf.Min(values.Length, tensor.shape.length);
-            for (var i = 0; i < count; i++)
-                values[i] = tensor[i];
+            tensor.CompleteAllPendingOperations();
+            var span = tensor.AsReadOnlySpan();
+            var count = Mathf.Min(values.Length, span.Length);
+            span.Slice(0, count).CopyTo(values.AsSpan(0, count));
+        }
+
+        static float ReadScalar(Tensor<float> tensor)
+        {
+            tensor.CompleteAllPendingOperations();
+            return tensor.AsReadOnlySpan()[0];
         }
 
         // What it cost, main thread and models, so it can be judged against a video playing.

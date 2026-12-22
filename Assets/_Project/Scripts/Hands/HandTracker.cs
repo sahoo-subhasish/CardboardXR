@@ -109,11 +109,11 @@ namespace CardboardXR.Hands
         [SerializeField] ModelAsset m_Detector;
         [SerializeField] ModelAsset m_Landmarker;
         [Tooltip("Camera images are scaled down to at most this width for the models.")]
-        [SerializeField] int m_MaxImageWidth = 640;
+        [SerializeField] int m_MaxImageWidth = 480;
         [Tooltip("While no hand is tracked, the palm detector runs at most this often, in seconds.")]
         [SerializeField] float m_SearchInterval = 0.5f;
         [Tooltip("While a hand is tracked, the landmarker runs at most this often, in seconds; 0 runs it on every image.")]
-        [SerializeField] float m_TrackInterval;
+        [SerializeField] float m_TrackInterval = 1f / 15f;
         [SerializeField, Range(0f, 1f)] float m_MinPalmScore = 0.5f;
         [SerializeField, Range(0f, 1f)] float m_MinHandPresence = 0.5f;
 
@@ -266,6 +266,7 @@ namespace CardboardXR.Hands
         readonly Vector3[] m_CameraJoints = new Vector3[HandGeometry.JointCount];
 
         // Statistics for the [Hands] status line.
+        readonly Stopwatch m_Stopwatch = new();
         int m_Images;
         int m_Results;
         int m_Detections;
@@ -302,9 +303,11 @@ namespace CardboardXR.Hands
         {
             m_AxesVariant = LaunchOptions.GetInt("handAxes", 0);
             // The models are the largest part of the app's heat, so their rate is a launch option:
-            // "handHz 10" runs the landmarker at most ten times a second, 0 on every image.
-            var handHz = LaunchOptions.GetInt("handHz", 0);
-            if (handHz > 0)
+            // "handHz 10" runs the landmarker at most ten times a second, "handHz 0" on every image.
+            var handHz = LaunchOptions.GetInt("handHz", -1);
+            if (handHz == 0)
+                m_TrackInterval = 0f;
+            else if (handHz > 0)
                 m_TrackInterval = 1f / handHz;
             m_CameraManager.frameReceived += OnCameraFrame;
             // Only on iOS for now, where environment depth comes from the Pro models' LiDAR. ARCore
@@ -623,24 +626,23 @@ namespace CardboardXR.Hands
                 return false;
 
             m_Images++;
-            var stopwatch = Stopwatch.StartNew();
+            m_Stopwatch.Restart();
             if (m_Region == null)
             {
                 var letterbox = Letterbox.Fit(m_ImageWidth, m_ImageHeight, PalmDecoder.InputSize);
                 ImageSampler.SampleLetterbox(m_Image, m_ImageWidth, m_ImageHeight, letterbox, m_DetectorPixels);
-                m_SampleMs += stopwatch.Elapsed.TotalMilliseconds;
-                stopwatch.Restart();
+                m_SampleMs += m_Stopwatch.Elapsed.TotalMilliseconds;
+                m_Stopwatch.Restart();
                 m_DetectorInput.Upload(m_DetectorPixels);
                 m_DetectorWorker.Schedule(m_DetectorInput);
-                // Once the first output is back the rest are ready.
+                // Once the first output is back asynchronously, read the rest directly without cloning.
                 using (var scores = await (m_DetectorWorker.PeekOutput(m_ScoresIndex) as Tensor<float>).ReadbackAndCloneAsync())
                     CopyTo(scores, m_Scores);
-                using (var boxes = (m_DetectorWorker.PeekOutput(m_BoxesIndex) as Tensor<float>).ReadbackAndClone())
-                    CopyTo(boxes, m_Boxes);
-                m_DetectMs += stopwatch.Elapsed.TotalMilliseconds;
-                m_Detections++;
                 if (!m_Running)
                     return true;
+                CopyTo(m_DetectorWorker.PeekOutput(m_BoxesIndex) as Tensor<float>, m_Boxes);
+                m_DetectMs += m_Stopwatch.Elapsed.TotalMilliseconds;
+                m_Detections++;
                 if (!PalmDecoder.TryDecodeBest(m_Boxes, m_Scores, m_Anchors, m_MinPalmScore, out var palm))
                 {
                     m_NextSearch = Time.unscaledTime + m_SearchInterval;
@@ -653,24 +655,20 @@ namespace CardboardXR.Hands
 
             var region = m_Region.Value;
             m_NextTrack = Time.unscaledTime + m_TrackInterval;
-            stopwatch.Restart();
+            m_Stopwatch.Restart();
             ImageSampler.SampleRegion(m_Image, m_ImageWidth, m_ImageHeight, region, k_LandmarkerSize, m_LandmarkerPixels);
-            m_SampleMs += stopwatch.Elapsed.TotalMilliseconds;
-            stopwatch.Restart();
+            m_SampleMs += m_Stopwatch.Elapsed.TotalMilliseconds;
+            m_Stopwatch.Restart();
             m_LandmarkerInput.Upload(m_LandmarkerPixels);
             m_LandmarkerWorker.Schedule(m_LandmarkerInput);
             using (var landmarks = await (m_LandmarkerWorker.PeekOutput(m_LandmarksIndex) as Tensor<float>).ReadbackAndCloneAsync())
                 CopyTo(landmarks, m_LandmarkValues);
-            float presence, handedness;
-            using (var output = (m_LandmarkerWorker.PeekOutput(m_PresenceIndex) as Tensor<float>).ReadbackAndClone())
-                presence = output[0];
-            using (var output = (m_LandmarkerWorker.PeekOutput(m_HandednessIndex) as Tensor<float>).ReadbackAndClone())
-                handedness = output[0];
-            using (var metric = (m_LandmarkerWorker.PeekOutput(m_MetricIndex) as Tensor<float>).ReadbackAndClone())
-                CopyTo(metric, m_MetricValues);
-            m_LandmarkMs += stopwatch.Elapsed.TotalMilliseconds;
             if (!m_Running)
                 return true;
+            var presence = ReadScalar(m_LandmarkerWorker.PeekOutput(m_PresenceIndex) as Tensor<float>);
+            var handedness = ReadScalar(m_LandmarkerWorker.PeekOutput(m_HandednessIndex) as Tensor<float>);
+            CopyTo(m_LandmarkerWorker.PeekOutput(m_MetricIndex) as Tensor<float>, m_MetricValues);
+            m_LandmarkMs += m_Stopwatch.Elapsed.TotalMilliseconds;
 
             // The model may give a probability or a logit.
             if (presence < 0f || presence > 1f)
@@ -981,9 +979,16 @@ namespace CardboardXR.Hands
 
         static void CopyTo(Tensor<float> tensor, float[] values)
         {
-            var count = Mathf.Min(values.Length, tensor.shape.length);
-            for (var i = 0; i < count; i++)
-                values[i] = tensor[i];
+            tensor.CompleteAllPendingOperations();
+            var span = tensor.AsReadOnlySpan();
+            var count = Mathf.Min(values.Length, span.Length);
+            span.Slice(0, count).CopyTo(values.AsSpan(0, count));
+        }
+
+        static float ReadScalar(Tensor<float> tensor)
+        {
+            tensor.CompleteAllPendingOperations();
+            return tensor.AsReadOnlySpan()[0];
         }
 
         void LogStatus()

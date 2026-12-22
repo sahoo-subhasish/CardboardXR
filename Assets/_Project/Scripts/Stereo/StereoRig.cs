@@ -27,13 +27,13 @@ namespace CardboardXR.Stereo
         [SerializeField] float m_FarClip = 1000f;
         [Tooltip("Eye texture resolution relative to half the screen each. The \"renderScale\" launch " +
                  "option overrides it, as a percentage: 70 means 0.7.")]
-        [SerializeField, Range(0.25f, 2f)] float m_RenderScale = 1f;
+        [SerializeField, Range(0.25f, 2f)] float m_RenderScale = 0.75f;
         [Tooltip("Anti-aliasing samples per eye texture: 1, 2, 4 or 8. The \"msaa\" launch option overrides it.")]
-        [SerializeField, Range(1, 8)] int m_Msaa = 2;
+        [SerializeField, Range(1, 8)] int m_Msaa = 1;
         [SerializeField] Color m_BackgroundColor = new(0.1f, 0.1f, 0.12f);
         [Tooltip("Android runs the display at the nearest refresh rate it supports, up to this. " +
                  "The \"fps\" launch option overrides it.")]
-        [SerializeField] int m_TargetFrameRate = 120;
+        [SerializeField] int m_TargetFrameRate = 60;
         [Tooltip("Keep the CPU at most one frame ahead of the GPU: lower latency, a little less throughput.")]
         [SerializeField] bool m_LowLatency = true;
         [Tooltip("Cardboard's alignment marker: a line up from the bottom center that lines up with the middle of the viewer.")]
@@ -197,6 +197,9 @@ namespace CardboardXR.Stereo
             eyeCamera.farClipPlane = m_FarClip;
             eyeCamera.cullingMask &= ~(1 << CompositorLayer | 1 << RightEyeOnlyLayer);
             eyeCamera.fieldOfView = m_MonoFieldOfView;
+            eyeCamera.allowHDR = false;
+            eyeCamera.allowMSAA = false;
+            eyeCamera.depthTextureMode = DepthTextureMode.None;
             eyeCamera.depth = 0;
             m_EyeCameras[0] = eyeCamera;
         }
@@ -210,6 +213,8 @@ namespace CardboardXR.Stereo
             {
                 name = $"{eye} Eye",
                 antiAliasing = m_Msaa,
+                useMipMap = false,
+                autoGenerateMips = false,
             };
 
             var eyeObject = new GameObject($"{eye} Eye");
@@ -224,6 +229,9 @@ namespace CardboardXR.Stereo
             eyeCamera.nearClipPlane = m_NearClip;
             eyeCamera.farClipPlane = m_FarClip;
             eyeCamera.cullingMask &= ~(1 << CompositorLayer | 1 << (eye == Eye.Left ? RightEyeOnlyLayer : LeftEyeOnlyLayer));
+            eyeCamera.allowHDR = false;
+            eyeCamera.allowMSAA = m_Msaa > 1;
+            eyeCamera.depthTextureMode = DepthTextureMode.None;
             eyeCamera.depth = -1;
             eyeCamera.targetTexture = m_EyeTextures[index];
             // Asymmetric frustum from the lens field of view; set after the clip planes.
@@ -255,6 +263,7 @@ namespace CardboardXR.Stereo
             compositorCamera.farClipPlane = 10f;
             compositorCamera.allowHDR = false;
             compositorCamera.allowMSAA = false;
+            compositorCamera.depthTextureMode = DepthTextureMode.None;
             compositorCamera.depth = 0;
 
             for (var i = 0; i < 2; i++)

@@ -53,12 +53,11 @@ Shader "CardboardXR/ShadowCatcher"
 
             // The penumbra's radius on the surface, in meters.
             static const float _Softness = 0.025;
-            // A Poisson disk: points spread evenly over the unit disk.
-            static const int k_Taps = 8;
+            // A Poisson disk: points spread evenly over the unit disk (4 rotated taps + center).
+            static const int k_Taps = 4;
             static const float2 k_Disk[k_Taps] =
             {
-                float2(-0.613, 0.617), float2(0.170, -0.040), float2(-0.299, 0.791), float2(0.645, 0.493),
-                float2(-0.651, -0.717), float2(0.421, 0.027), float2(-0.818, -0.264), float2(-0.007, -0.946),
+                float2(-0.613, 0.617), float2(0.421, 0.027), float2(-0.299, -0.791), float2(0.645, -0.493),
             };
 
             struct Attributes
@@ -85,9 +84,19 @@ Shader "CardboardXR/ShadowCatcher"
 
             half4 Frag(Varyings input) : SV_Target
             {
+                // Skip all shadow lookups when shadows are off (e.g. VR) or at transparent plane edges.
+                if (_ShadowCatcherStrength <= 0.001 || input.edge <= 0.001)
+                    return half4(1.0, 1.0, 1.0, 1.0);
+                // Fade out toward the end of the shadow distance rather than cutting off.
+                half fade = GetMainLightShadowFade(input.positionWS);
+                if (fade >= 0.999)
+                    return half4(1.0, 1.0, 1.0, 1.0);
+
                 // Turned per pixel, so the taps' pattern doesn't show as banding.
                 float angle = InterleavedGradientNoise(input.positionCS.xy, 0) * TWO_PI;
-                float2x2 turn = float2x2(cos(angle), -sin(angle), sin(angle), cos(angle));
+                float s, c;
+                sincos(angle, s, c);
+                float2x2 turn = float2x2(c, -s, s, c);
                 half lit = MainLightRealtimeShadow(TransformWorldToShadowCoord(input.positionWS));
                 [unroll]
                 for (int i = 0; i < k_Taps; i++)
@@ -96,9 +105,7 @@ Shader "CardboardXR/ShadowCatcher"
                     float3 position = input.positionWS + float3(offset.x, 0.0, offset.y);
                     lit += MainLightRealtimeShadow(TransformWorldToShadowCoord(position));
                 }
-                lit /= k_Taps + 1;
-                // Fade out toward the end of the shadow distance rather than cutting off.
-                half fade = GetMainLightShadowFade(input.positionWS);
+                lit *= (1.0 / (k_Taps + 1));
                 lit = lerp(lit, 1.0, fade);
                 half shade = (1.0 - lit) * _ShadowCatcherStrength * smoothstep(0.0, 1.0, input.edge);
                 return half4((1.0 - shade).xxx, 1.0);

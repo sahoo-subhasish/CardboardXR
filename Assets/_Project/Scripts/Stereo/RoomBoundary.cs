@@ -77,6 +77,7 @@ namespace CardboardXR.Stereo
 
         bool m_WasSixDof;
         bool m_Scanning;
+        bool m_GlobalsActive;
         // How much the scan's surfaces show, easing to 1 while scanning and to 0 after, and where the
         // scan's wave started, in world space.
         float m_ScanShown;
@@ -172,28 +173,40 @@ namespace CardboardXR.Stereo
             var sessionToWorld = m_Fusion.SessionToWorld;
             transform.SetPositionAndRotation(sessionToWorld.position, sessionToWorld.rotation);
             var head = m_Fusion.transform.position;
-            Shader.SetGlobalVector(k_HeadId, head);
-            Shader.SetGlobalMatrix(k_WorldToSessionId, transform.worldToLocalMatrix);
             // While scanning, every surface shows, so the user can see what's been found: revealed by
             // the wave, which only spreads while tracking, since nothing is found before.
             var showScan = ShowAll || m_Scanning;
             m_ScanShown = Mathf.MoveTowards(m_ScanShown, showScan ? 1f : 0f,
                 Time.unscaledDeltaTime / (showScan ? k_ShowSeconds : k_HideSeconds));
-            Shader.SetGlobalFloat(k_ScanId, Mathf.SmoothStep(0f, 1f, m_ScanShown));
-            Shader.SetGlobalVector(k_WaveId, new Vector4(m_WaveOrigin.x, m_WaveOrigin.y, m_WaveOrigin.z,
-                ShowAll ? 1000f : m_ScanTime * k_WaveSpeed));
-            if (!m_WarnWhenNear || (m_Passthrough != null && m_Passthrough.IsOn))
+            var warn = m_WarnWhenNear && !(m_Passthrough != null && m_Passthrough.IsOn);
+            var active = m_ScanShown > 0f || warn;
+            // Always keep world-to-session fresh for any gaze highlight spot between scans.
+            Shader.SetGlobalMatrix(k_WorldToSessionId, transform.worldToLocalMatrix);
+            if (active)
             {
-                // Otherwise only scans and the surface pointed at show.
-                Shader.SetGlobalFloat(k_RadiusId, 0f);
+                m_GlobalsActive = true;
+                Shader.SetGlobalVector(k_HeadId, head);
+                Shader.SetGlobalFloat(k_ScanId, Mathf.SmoothStep(0f, 1f, m_ScanShown));
+                Shader.SetGlobalVector(k_WaveId, new Vector4(m_WaveOrigin.x, m_WaveOrigin.y, m_WaveOrigin.z,
+                    ShowAll ? 1000f : m_ScanTime * k_WaveSpeed));
+                if (warn)
+                {
+                    Shader.SetGlobalFloat(k_RadiusId, m_WarningDistance);
+                    // The session-to-world rotation is a turn about the vertical, so heights just
+                    // shift. Until the floor is found, assume it's as deep as the shallowest floor
+                    // PickFloor takes.
+                    Shader.SetGlobalFloat(k_FloorId, m_Floor.HasValue ? sessionToWorld.position.y + m_Floor.Value : head.y - m_MinFloorDepth);
+                }
+                else
+                {
+                    Shader.SetGlobalFloat(k_RadiusId, 0f);
+                }
             }
-            else
+            else if (m_GlobalsActive)
             {
-                Shader.SetGlobalFloat(k_RadiusId, m_WarningDistance);
-                // The session-to-world rotation is a turn about the vertical, so heights just
-                // shift. Until the floor is found, assume it's as deep as the shallowest floor
-                // PickFloor takes.
-                Shader.SetGlobalFloat(k_FloorId, m_Floor.HasValue ? sessionToWorld.position.y + m_Floor.Value : head.y - m_MinFloorDepth);
+                m_GlobalsActive = false;
+                Shader.SetGlobalFloat(k_ScanId, 0f);
+                Shader.SetGlobalFloat(k_RadiusId, 0f);
             }
 
             if (Time.unscaledTime < m_NextFloorCheck)

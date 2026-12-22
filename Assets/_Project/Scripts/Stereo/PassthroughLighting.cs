@@ -43,6 +43,8 @@ namespace CardboardXR.Stereo
         Color m_TargetColor = Color.white;
         float m_TargetIntensity = k_DefaultIntensity;
         SphericalHarmonicsL2? m_TargetAmbient;
+        bool m_AmbientDirty;
+        Color m_LastFlatAmbient = new(-1f, -1f, -1f);
         string m_Source = "none yet";
         // The main light's strength as the estimate gave it, before clamping, for tuning.
         float m_RawStrength;
@@ -75,6 +77,8 @@ namespace CardboardXR.Stereo
             m_TargetColor = Color.white;
             m_TargetIntensity = k_DefaultIntensity;
             m_TargetAmbient = null;
+            m_AmbientDirty = false;
+            m_LastFlatAmbient = k_DefaultAmbient;
             m_Light.transform.rotation = m_TargetRotation;
             m_Light.color = m_TargetColor;
             m_Light.intensity = m_TargetIntensity;
@@ -92,7 +96,8 @@ namespace CardboardXR.Stereo
                 m_CameraManager.requestedLightEstimation = active ? Requested : LightEstimation.None;
                 if (active)
                 {
-                    m_Light.shadows = LightShadows.Soft;
+                    // Hard shadows here; ShadowCatcher.shader does its own Poisson softening.
+                    m_Light.shadows = LightShadows.Hard;
                     Shader.SetGlobalFloat(k_ShadowStrengthId, k_ShadowStrength);
                     m_TargetRotation = DefaultRotation;
                     m_Source = "none yet";
@@ -108,14 +113,43 @@ namespace CardboardXR.Stereo
             if (!m_Active)
                 return;
 
-            var ease = 1f - Mathf.Exp(-Time.unscaledDeltaTime / k_EaseSeconds);
-            m_Light.transform.rotation = Quaternion.Slerp(m_Light.transform.rotation, m_TargetRotation, ease);
-            m_Light.color = Color.Lerp(m_Light.color, m_TargetColor, ease);
-            m_Light.intensity = Mathf.Lerp(m_Light.intensity, m_TargetIntensity, ease);
+            var currentRotation = m_Light.transform.rotation;
+            var currentColor = m_Light.color;
+            var currentIntensity = m_Light.intensity;
+            var colorChanged = !Mathf.Approximately(currentColor.r, m_TargetColor.r) ||
+                               !Mathf.Approximately(currentColor.g, m_TargetColor.g) ||
+                               !Mathf.Approximately(currentColor.b, m_TargetColor.b);
+            var intensityChanged = Mathf.Abs(currentIntensity - m_TargetIntensity) > 1e-4f;
+            var rotationChanged = Quaternion.Angle(currentRotation, m_TargetRotation) > 0.05f;
+            if (colorChanged || intensityChanged || rotationChanged)
+            {
+                var ease = 1f - Mathf.Exp(-Time.unscaledDeltaTime / k_EaseSeconds);
+                if (rotationChanged)
+                    m_Light.transform.rotation = Quaternion.Slerp(currentRotation, m_TargetRotation, ease);
+                if (colorChanged)
+                    m_Light.color = Color.Lerp(currentColor, m_TargetColor, ease);
+                if (intensityChanged)
+                    m_Light.intensity = Mathf.Lerp(currentIntensity, m_TargetIntensity, ease);
+            }
             if (m_TargetAmbient.HasValue)
-                RenderSettings.ambientProbe = m_TargetAmbient.Value;
+            {
+                if (m_AmbientDirty)
+                {
+                    RenderSettings.ambientProbe = m_TargetAmbient.Value;
+                    m_AmbientDirty = false;
+                }
+            }
             else
-                SetFlatAmbient(m_Light.color * (m_Light.intensity * k_AmbientShare));
+            {
+                var flat = m_Light.color * (m_Light.intensity * k_AmbientShare);
+                if (Mathf.Abs(flat.r - m_LastFlatAmbient.r) > 0.002f ||
+                    Mathf.Abs(flat.g - m_LastFlatAmbient.g) > 0.002f ||
+                    Mathf.Abs(flat.b - m_LastFlatAmbient.b) > 0.002f)
+                {
+                    m_LastFlatAmbient = flat;
+                    SetFlatAmbient(flat);
+                }
+            }
 
             if (Time.unscaledTime >= m_NextLog)
             {
@@ -186,6 +220,7 @@ namespace CardboardXR.Stereo
             if (estimate.ambientSphericalHarmonics is { } harmonics)
             {
                 m_TargetAmbient = harmonics;
+                m_AmbientDirty = true;
                 source += "harmonics";
             }
 

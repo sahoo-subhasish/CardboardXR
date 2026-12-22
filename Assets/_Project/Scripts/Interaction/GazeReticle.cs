@@ -34,6 +34,11 @@ namespace CardboardXR.Interaction
         bool m_Interactive;
         // 0 is the dot, 1 the full ring.
         float m_Growth;
+        float m_Outline;
+        float m_LastDistance = -1f;
+        float m_LastGrowth = -1f;
+        bool m_LastHandSeen;
+        bool m_HasApplied;
 
         // Whether a hand is in the camera's view, ready to pinch: the reticle turns light blue, since
         // otherwise nothing says whether a pinch will register.
@@ -49,25 +54,36 @@ namespace CardboardXR.Interaction
         {
             m_Renderer = GetComponent<MeshRenderer>();
             m_Block = new MaterialPropertyBlock();
+            m_Outline = Mathf.Tan(m_OutlineDegrees * Mathf.Deg2Rad);
         }
 
         void LateUpdate()
         {
-            m_Growth = Mathf.Lerp(m_Growth, m_Interactive ? 1f : 0f, Mathf.Clamp01(Time.unscaledDeltaTime * m_GrowthSpeed));
+            var target = m_Interactive ? 1f : 0f;
+            m_Growth = Mathf.Abs(m_Growth - target) > 1e-4f
+                ? Mathf.Lerp(m_Growth, target, Mathf.Clamp01(Time.unscaledDeltaTime * m_GrowthSpeed))
+                : target;
+            var handSeen = HandSeen;
+            if (m_HasApplied && Mathf.Approximately(m_Distance, m_LastDistance) &&
+                Mathf.Approximately(m_Growth, m_LastGrowth) && handSeen == m_LastHandSeen)
+                return;
+            m_HasApplied = true;
+            m_LastDistance = m_Distance;
+            m_LastGrowth = m_Growth;
+            m_LastHandSeen = handSeen;
 
             // Radii per meter of distance.
             var inner = RadiusForDiameter(m_GrowthDegrees * m_Growth);
             var outer = RadiusForDiameter(m_DotDegrees + m_GrowthDegrees * m_Growth);
-            var outline = Mathf.Tan(m_OutlineDegrees * Mathf.Deg2Rad);
-            var quadRadius = outer + outline;
+            var quadRadius = outer + m_Outline;
 
             transform.localPosition = new Vector3(0f, 0f, m_Distance);
             var size = 2f * quadRadius * m_Distance;
             transform.localScale = new Vector3(size, size, 1f);
             m_Block.SetFloat(k_Inner, inner / quadRadius);
             m_Block.SetFloat(k_Outer, outer / quadRadius);
-            m_Block.SetFloat(k_Outline, outline / quadRadius);
-            m_Block.SetColor(k_Color, HandSeen ? m_HandColor : m_Color);
+            m_Block.SetFloat(k_Outline, m_Outline / quadRadius);
+            m_Block.SetColor(k_Color, handSeen ? m_HandColor : m_Color);
             m_Renderer.SetPropertyBlock(m_Block);
         }
 

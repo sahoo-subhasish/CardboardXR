@@ -44,8 +44,9 @@ namespace CardboardXR.Stereo
         [SerializeField] M3Button m_Toggle;
         [Tooltip("How far in front of the camera the image is shown without a focus. It's one flat image, so everything in it appears at this depth.")]
         [SerializeField] float m_Distance = 2f;
-        [Tooltip("Height of the passthrough texture in pixels; its width follows the camera image's shape.")]
-        [SerializeField] int m_TextureHeight = 720;
+        [Tooltip("Height of the passthrough texture in pixels; its width follows the camera image's shape. " +
+                 "The \"passthroughHeight\" launch option overrides it.")]
+        [SerializeField] int m_TextureHeight = 480;
 
         ARCameraManager m_CameraManager;
         TrackedPoseDriver m_PoseDriver;
@@ -64,6 +65,8 @@ namespace CardboardXR.Stereo
         bool m_HasImage;
         float? m_FocusDistance;
         float m_ShownDistance;
+        float m_PlacedDistance = -1f;
+        bool m_FrustumDirty;
 
         public bool IsOn => m_On;
 
@@ -89,6 +92,9 @@ namespace CardboardXR.Stereo
         // After the other components' OnEnable, so the mode set here sticks.
         void Start()
         {
+            var height = LaunchOptions.GetInt("passthroughHeight", 0);
+            if (height > 0)
+                m_TextureHeight = Mathf.Max(16, height);
             m_ArViewActive = LaunchOptions.GetInt("arView", 0) != 0;
             if (LaunchOptions.GetInt("passthrough", 0) != 0)
                 SetPassthrough(true);
@@ -176,10 +182,16 @@ namespace CardboardXR.Stereo
             // Screen UV maps to NDC as 2uv - 1, which ARCore's projection maps to camera space at unit
             // distance as (ndc + p02) / p00 across and (ndc + p12) / p11 up.
             var projection = args.projectionMatrix.Value;
-            m_FrustumSize = new Vector2(2f * size.x / projection.m00, 2f * size.y / projection.m11);
-            m_FrustumCenter = new Vector2(
+            var frustumSize = new Vector2(2f * size.x / projection.m00, 2f * size.y / projection.m11);
+            var frustumCenter = new Vector2(
                 (min.x + max.x - 1f + projection.m02) / projection.m00,
                 (min.y + max.y - 1f + projection.m12) / projection.m11);
+            if (frustumSize != m_FrustumSize || frustumCenter != m_FrustumCenter)
+            {
+                m_FrustumSize = frustumSize;
+                m_FrustumCenter = frustumCenter;
+                m_FrustumDirty = true;
+            }
             if (m_HasImage)
                 return;
 
@@ -241,11 +253,15 @@ namespace CardboardXR.Stereo
                 m_Texture.Release();
                 Destroy(m_Texture);
             }
-            // With a depth buffer, because both providers' background shaders declare ZWrite On and
-            // write SV_Depth. Metal drops the draw when the target has no depth to write to, which
-            // left the texture on the clear colour; GLES on Android tolerated it, so this only ever
-            // showed up on the iPhone, as a black passthrough image with nothing logged.
-            m_Texture = new RenderTexture(width, height, 24) { name = "Passthrough" };
+            // With a 16-bit depth buffer (no stencil needed), because both providers' background shaders
+            // declare ZWrite On and write SV_Depth. Metal drops the draw when the target has no depth to
+            // write to, which left the texture on the clear colour; GLES on Android tolerated it.
+            m_Texture = new RenderTexture(width, height, 16)
+            {
+                name = "Passthrough",
+                useMipMap = false,
+                autoGenerateMips = false,
+            };
             m_Screen.material.mainTexture = m_Texture;
         }
 
@@ -324,7 +340,8 @@ namespace CardboardXR.Stereo
             m_Commands ??= new CommandBuffer { name = "Passthrough Camera Image" };
             m_Commands.Clear();
             m_Commands.SetRenderTarget(m_Texture);
-            m_Commands.ClearRenderTarget(false, true, Color.black);
+            // Clear depth too so tile-based mobile GPUs skip loading stale depth from RAM.
+            m_Commands.ClearRenderTarget(true, true, Color.black);
             m_Commands.SetViewProjectionMatrices(Matrix4x4.identity, Matrix4x4.Ortho(0f, 1f, 0f, 1f, -0.1f, 9.9f));
             m_Commands.DrawMesh(m_Quad, Matrix4x4.identity, m_CameraMaterial);
             Graphics.ExecuteCommandBuffer(m_Commands);
@@ -376,9 +393,20 @@ namespace CardboardXR.Stereo
 
             // Eased in proportion, so moving from 2 m to 0.3 m takes as long as 0.3 m to 0.045 m would.
             var target = Mathf.Clamp(m_FocusDistance ?? m_Distance, k_MinDistance, m_Distance);
-            var step = 1f - Mathf.Exp(-Time.unscaledDeltaTime / k_FocusSeconds);
-            m_ShownDistance = Mathf.Exp(Mathf.Lerp(Mathf.Log(m_ShownDistance), Mathf.Log(target), step));
+            if (Mathf.Abs(m_ShownDistance - target) > 1e-4f)
+            {
+                var step = 1f - Mathf.Exp(-Time.unscaledDeltaTime / k_FocusSeconds);
+                m_ShownDistance = Mathf.Exp(Mathf.Lerp(Mathf.Log(m_ShownDistance), Mathf.Log(target), step));
+            }
+            else
+            {
+                m_ShownDistance = target;
+            }
             var d = m_ShownDistance;
+            if (!m_FrustumDirty && Mathf.Approximately(d, m_PlacedDistance))
+                return;
+            m_FrustumDirty = false;
+            m_PlacedDistance = d;
             var screen = m_Screen.transform;
             screen.SetLocalPositionAndRotation(new Vector3(m_FrustumCenter.x * d, m_FrustumCenter.y * d, d), Quaternion.identity);
             screen.localScale = new Vector3(m_FrustumSize.x * d, m_FrustumSize.y * d, 1f);

@@ -681,8 +681,8 @@ namespace ProjectBootstrap
             serialized.ApplyModifiedPropertiesWithoutUndo();
         }
 
-        // Soft main-light shadows over k_ShadowDistance, received by transparent objects too, in every
-        // URP asset and renderer the project uses.
+        // Hard main-light shadows over k_ShadowDistance, received by transparent objects too, in every
+        // URP asset and renderer the project uses (ShadowCatcher.shader does its own softening).
         static void ConfigureShadows()
         {
             var assets = new System.Collections.Generic.HashSet<UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset>();
@@ -698,7 +698,7 @@ namespace ProjectBootstrap
                 var serialized = new SerializedObject(asset);
                 var changed = false;
                 changed |= Set(serialized.FindProperty("m_MainLightShadowsSupported"), true);
-                changed |= Set(serialized.FindProperty("m_SoftShadowsSupported"), true);
+                changed |= Set(serialized.FindProperty("m_SoftShadowsSupported"), false);
                 var distance = serialized.FindProperty("m_ShadowDistance");
                 if (!Mathf.Approximately(distance.floatValue, k_ShadowDistance))
                 {
@@ -709,7 +709,7 @@ namespace ProjectBootstrap
                 {
                     serialized.ApplyModifiedPropertiesWithoutUndo();
                     AssetDatabase.SaveAssetIfDirty(asset);
-                    Debug.Log($"[StereoBuilder] Soft shadows within {k_ShadowDistance} m on {asset.name}");
+                    Debug.Log($"[StereoBuilder] Hard shadows within {k_ShadowDistance} m on {asset.name}");
                 }
                 // The shadow catcher is transparent, and the mobile renderer had transparent objects
                 // not receive shadows, which strips the shadow keywords from it: no shadows on phones,

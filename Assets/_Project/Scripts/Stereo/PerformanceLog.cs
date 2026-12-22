@@ -36,7 +36,9 @@ namespace CardboardXR.Stereo
 
         void Start()
         {
-            m_Android = Application.platform == RuntimePlatform.Android;
+            // Scanning /proc/self/task and querying battery intents every 5 s causes hitches on mobile;
+            // keep it opt-in via the "perfLog 1" launch option.
+            m_Android = Application.platform == RuntimePlatform.Android && LaunchOptions.GetInt("perfLog", 0) != 0;
             if (!m_Android)
                 return;
             try

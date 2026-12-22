@@ -12,8 +12,10 @@ namespace CardboardXR.Demos.Video
     // whole sphere is clickable (Clicked), for toggling the controls with a tap anywhere.
     public class VideoSphere : MonoBehaviour
     {
-        const int k_Rings = 48;
-        const int k_Segments = 96;
+        const int k_Rings = 32;
+        const int k_Segments = 64;
+        const int k_ColliderRings = 12;
+        const int k_ColliderSegments = 24;
 
         [Tooltip("An unlit material whose main texture the video is drawn into. Copied for each eye.")]
         [SerializeField] Material m_Material;
@@ -25,6 +27,7 @@ namespace CardboardXR.Demos.Video
         readonly Material[] m_Materials = new Material[2];
         Mesh m_Full;
         Mesh m_Half;
+        Mesh m_ClickMesh;
         GameObject m_ClickSurface;
 
         // A tap or pinch with the gaze on the video, rather than on a panel.
@@ -48,10 +51,11 @@ namespace CardboardXR.Demos.Video
             }
 
             // Always the whole sphere, so a tap anywhere counts, even outside a 180 video. It faces
-            // inward, which is the side the gaze's ray meets.
+            // inward, which is the side the gaze's ray meets. Use a coarse mesh for cheap raycasts.
+            m_ClickMesh = BuildMesh(Projection.Full360, m_Radius, k_ColliderRings, k_ColliderSegments);
             m_ClickSurface = new GameObject("Click Surface");
             m_ClickSurface.transform.SetParent(transform, false);
-            m_ClickSurface.AddComponent<MeshCollider>().sharedMesh = m_Full;
+            m_ClickSurface.AddComponent<MeshCollider>().sharedMesh = m_ClickMesh;
             m_ClickSurface.AddComponent<ClickRelay>().Clicked += () => Clicked?.Invoke();
             m_ClickSurface.SetActive(false);
         }
@@ -62,6 +66,7 @@ namespace CardboardXR.Demos.Video
                 Destroy(material);
             Destroy(m_Full);
             Destroy(m_Half);
+            Destroy(m_ClickMesh);
         }
 
         void LateUpdate()
@@ -107,16 +112,19 @@ namespace CardboardXR.Demos.Video
 
         // A sphere or its front half, facing inward. The seam repeats its column of vertices so the
         // texture doesn't wrap backwards across one strip.
-        public static Mesh BuildMesh(Projection projection, float radius)
+        public static Mesh BuildMesh(Projection projection, float radius) =>
+            BuildMesh(projection, radius, k_Rings, k_Segments);
+
+        static Mesh BuildMesh(Projection projection, float radius, int rings, int fullSegments)
         {
             var half = projection == Projection.Half180;
-            var segments = half ? k_Segments / 2 : k_Segments;
+            var segments = half ? fullSegments / 2 : fullSegments;
             var span = half ? Mathf.PI : 2f * Mathf.PI;
-            var vertices = new Vector3[(k_Rings + 1) * (segments + 1)];
+            var vertices = new Vector3[(rings + 1) * (segments + 1)];
             var uvs = new Vector2[vertices.Length];
-            for (var ring = 0; ring <= k_Rings; ring++)
+            for (var ring = 0; ring <= rings; ring++)
             {
-                var latitude = -Mathf.PI / 2f + Mathf.PI * ring / k_Rings;
+                var latitude = -Mathf.PI / 2f + Mathf.PI * ring / rings;
                 for (var segment = 0; segment <= segments; segment++)
                 {
                     var longitude = -span / 2f + span * segment / segments;
@@ -126,9 +134,9 @@ namespace CardboardXR.Demos.Video
                 }
             }
 
-            var triangles = new int[k_Rings * segments * 6];
+            var triangles = new int[rings * segments * 6];
             var t = 0;
-            for (var ring = 0; ring < k_Rings; ring++)
+            for (var ring = 0; ring < rings; ring++)
             {
                 for (var segment = 0; segment < segments; segment++)
                 {
@@ -147,7 +155,7 @@ namespace CardboardXR.Demos.Video
             var mesh = new Mesh
             {
                 name = half ? "Video Hemisphere" : "Video Sphere",
-                indexFormat = UnityEngine.Rendering.IndexFormat.UInt32,
+                indexFormat = vertices.Length > 65535 ? UnityEngine.Rendering.IndexFormat.UInt32 : UnityEngine.Rendering.IndexFormat.UInt16,
                 vertices = vertices,
                 uv = uvs,
                 triangles = triangles,
